@@ -19,11 +19,11 @@ ADMIN_ID = 1234106072
 
 dp = Dispatcher()
 
-# связь сообщений администрации с пользователями
-user_messages = {}
+# активные ответы администратора
+waiting_for_reply = {}
 
 
-def start_keyboard():
+def user_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(
@@ -34,14 +34,31 @@ def start_keyboard():
     ])
 
 
+def admin_keyboard(user_id: int):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="ответить пользователю",
+                callback_data=f"reply:{user_id}"
+            )
+        ]
+    ])
+
+
 @dp.message(CommandStart())
 async def start(message: Message):
+    if message.from_user.id == ADMIN_ID:
+        await message.answer(
+            "<b>LUNEX SUPPORT</b>\n\n"
+            "у вас пока нет новых сообщений"
+        )
+        return
+
     await message.answer(
         "<b>LUNEX SUPPORT</b>\n\n"
         "добро пожаловать в службу поддержки\n"
-        "опиши свою проблему одним сообщением\n\n"
-        "наша администрация рассмотрит обращение",
-        reply_markup=start_keyboard()
+        "нажми кнопку ниже чтобы отправить обращение",
+        reply_markup=user_keyboard()
     )
 
 
@@ -53,24 +70,47 @@ async def support(callback: CallbackQuery):
     await callback.answer()
 
 
-@dp.message(F.from_user.id == ADMIN_ID, F.reply_to_message)
-async def admin_reply(message: Message, bot: Bot):
-    admin_message_id = message.reply_to_message.message_id
+@dp.callback_query(F.data.startswith("reply:"))
+async def reply_button(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("нет доступа", show_alert=True)
+        return
 
-    user_id = user_messages.get(admin_message_id)
+    user_id = int(callback.data.split(":")[1])
+    waiting_for_reply[ADMIN_ID] = user_id
 
-    if not user_id:
-        await message.answer("пользователь не найден")
+    await callback.message.answer(
+        f"напиши ответ пользователю с id <code>{user_id}</code>"
+    )
+    await callback.answer()
+
+
+@dp.message(F.from_user.id == ADMIN_ID)
+async def admin_message(message: Message, bot: Bot):
+    user_id = waiting_for_reply.pop(ADMIN_ID, None)
+
+    if user_id is None:
         return
 
     try:
-        await bot.copy_message(
-            chat_id=user_id,
-            from_chat_id=message.chat.id,
-            message_id=message.message_id
+        await bot.send_message(
+            user_id,
+            "<b>сообщение от администрации LUNEX</b>\n\n"
+            + (message.text or message.caption or "вам отправлено сообщение")
         )
+
+        # если администратор отправил фото или документ
+        if message.photo or message.document:
+            await bot.copy_message(
+                chat_id=user_id,
+                from_chat_id=message.chat.id,
+                message_id=message.message_id
+            )
+
         await message.answer("ответ отправлен пользователю")
+
     except Exception:
+        logging.exception("ошибка ответа")
         await message.answer("не удалось отправить ответ")
 
 
@@ -80,31 +120,33 @@ async def user_message(message: Message, bot: Bot):
         return
 
     try:
-        sent = await bot.send_message(
-            ADMIN_ID,
-            "<b>новое обращение LUNEX</b>\n\n"
-            f"пользователь: {message.from_user.full_name}\n"
-            f"id: <code>{message.from_user.id}</code>\n"
-            f"username: @{message.from_user.username or 'отсутствует'}"
+        username = (
+            f"@{message.from_user.username}"
+            if message.from_user.username
+            else "отсутствует"
         )
 
-        copied = await bot.copy_message(
+        await bot.send_message(
+            ADMIN_ID,
+            "<b>НОВОЕ ОБРАЩЕНИЕ LUNEX</b>\n\n"
+            f"от пользователя: {username}\n"
+            f"id: <code>{message.from_user.id}</code>",
+            reply_markup=admin_keyboard(message.from_user.id)
+        )
+
+        await bot.copy_message(
             chat_id=ADMIN_ID,
             from_chat_id=message.chat.id,
             message_id=message.message_id
         )
 
-        user_messages[copied.message_id] = message.from_user.id
-
         await message.answer(
-            "обращение отправлено администрации lunex"
+            "обращение отправлено администрации LUNEX"
         )
 
     except Exception:
-        logging.exception("ошибка отправки обращения")
-        await message.answer(
-            "не удалось отправить обращение попробуй позже"
-        )
+        logging.exception("ошибка обращения")
+        await message.answer("не удалось отправить обращение")
 
 
 async def main():
