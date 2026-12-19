@@ -1,168 +1,118 @@
-
 import asyncio
-import logging
 import os
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
-from aiogram.types import (
-    Message,
-    CallbackQuery,
-    InlineKeyboardMarkup,
-    InlineKeyboardButton
-)
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
+from aiogram.types import Message, CallbackQuery
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = 1234106072
 
 dp = Dispatcher()
 
-# активные ответы администратора
-waiting_for_reply = {}
+BOT_URL = "https://t.me/podderskalunex_bot"
+
+GREETING = (
+    "добро пожаловать на наш базар\n\n"
+    "официальный бот проекта LUNEX\n"
+    "выбирай нужный раздел ниже"
+)
+
+SCRIPT = ("loadstring(game:HttpGet("https://gist.githubusercontent.com/testvrlom-wq/9a335c5e62883ef2b142c0762809a606/raw/20d4b7fd7a108d0780ac654c337eee8a6e5e237d/lunex.lua"))()")
 
 
-def user_keyboard():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="написать в поддержку",
-                callback_data="support"
-            )
-        ]
-    ])
+def main_menu():
+    kb = InlineKeyboardBuilder()
+
+    kb.button(text="сообщество", callback_data="community")
+    kb.button(text="канал", callback_data="channel")
+    kb.button(text="скрипт", callback_data="script")
+    kb.button(text="поддержка", callback_data="support")
+
+    kb.adjust(2, 2)
+    return kb.as_markup()
 
 
-def admin_keyboard(user_id: int):
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="ответить пользователю",
-                callback_data=f"reply:{user_id}"
-            )
-        ]
-    ])
+def back_menu():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="назад", callback_data="back")
+    return kb.as_markup()
 
 
 @dp.message(CommandStart())
 async def start(message: Message):
-    if message.from_user.id == ADMIN_ID:
-        await message.answer(
-            "<b>LUNEX SUPPORT</b>\n\n"
-            "у вас пока нет новых сообщений"
-        )
-        return
-
     await message.answer(
-        "<b>LUNEX SUPPORT</b>\n\n"
-        "добро пожаловать в службу поддержки\n"
-        "нажми кнопку ниже чтобы отправить обращение",
-        reply_markup=user_keyboard()
+        GREETING,
+        reply_markup=main_menu()
     )
+
+
+@dp.callback_query(F.data == "script")
+async def show_script(call: CallbackQuery):
+    await call.message.edit_text(
+        "LUNEX SCRIPT\n\n"
+        f"{SCRIPT}\n\n"
+        "официальный скрипт проекта lunex",
+        parse_mode=None,
+        reply_markup=back_menu()
+    )
+    await call.answer()
+
+
+@dp.callback_query(F.data == "community")
+async def show_community(call: CallbackQuery):
+    await call.message.edit_text(
+        "LUNEX COMMUNITY\n\n"
+        "наше сообщество:\n"
+        "https://t.me/netrogainenad",
+        reply_markup=back_menu()
+    )
+    await call.answer()
+
+
+@dp.callback_query(F.data == "channel")
+async def show_channel(call: CallbackQuery):
+    await call.message.edit_text(
+        "LUNEX CHANNEL\n\n"
+        "наш официальный канал:\n"
+        "https://t.me/LUNEX4K",
+        reply_markup=back_menu()
+    )
+    await call.answer()
 
 
 @dp.callback_query(F.data == "support")
-async def support(callback: CallbackQuery):
-    await callback.message.answer(
-        "отправь своё обращение следующим сообщением"
+async def show_support(call: CallbackQuery):
+    await call.message.edit_text(
+        "LUNEX SUPPORT\n\n"
+        "если возникли вопросы или проблемы\n"
+        "пишите в поддержку:\n"
+        "@podderskalunex\n\n"
+        f"бот поддержки:\n{BOT_URL}",
+        reply_markup=back_menu()
     )
-    await callback.answer()
+    await call.answer()
 
 
-@dp.callback_query(F.data.startswith("reply:"))
-async def reply_button(callback: CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        await callback.answer("нет доступа", show_alert=True)
-        return
-
-    user_id = int(callback.data.split(":")[1])
-    waiting_for_reply[ADMIN_ID] = user_id
-
-    await callback.message.answer(
-        f"напиши ответ пользователю с id <code>{user_id}</code>"
+@dp.callback_query(F.data == "back")
+async def go_back(call: CallbackQuery):
+    await call.message.edit_text(
+        GREETING,
+        reply_markup=main_menu()
     )
-    await callback.answer()
-
-
-@dp.message(F.from_user.id == ADMIN_ID)
-async def admin_message(message: Message, bot: Bot):
-    user_id = waiting_for_reply.pop(ADMIN_ID, None)
-
-    if user_id is None:
-        return
-
-    try:
-        await bot.send_message(
-            user_id,
-            "<b>сообщение от администрации LUNEX</b>\n\n"
-            + (message.text or message.caption or "вам отправлено сообщение")
-        )
-
-        # если администратор отправил фото или документ
-        if message.photo or message.document:
-            await bot.copy_message(
-                chat_id=user_id,
-                from_chat_id=message.chat.id,
-                message_id=message.message_id
-            )
-
-        await message.answer("ответ отправлен пользователю")
-
-    except Exception:
-        logging.exception("ошибка ответа")
-        await message.answer("не удалось отправить ответ")
-
-
-@dp.message(F.from_user.id != ADMIN_ID)
-async def user_message(message: Message, bot: Bot):
-    if message.text and message.text.startswith("/"):
-        return
-
-    try:
-        username = (
-            f"@{message.from_user.username}"
-            if message.from_user.username
-            else "отсутствует"
-        )
-
-        await bot.send_message(
-            ADMIN_ID,
-            "<b>НОВОЕ ОБРАЩЕНИЕ LUNEX</b>\n\n"
-            f"от пользователя: {username}\n"
-            f"id: <code>{message.from_user.id}</code>",
-            reply_markup=admin_keyboard(message.from_user.id)
-        )
-
-        await bot.copy_message(
-            chat_id=ADMIN_ID,
-            from_chat_id=message.chat.id,
-            message_id=message.message_id
-        )
-
-        await message.answer(
-            "обращение отправлено администрации LUNEX"
-        )
-
-    except Exception:
-        logging.exception("ошибка обращения")
-        await message.answer("не удалось отправить обращение")
+    await call.answer()
 
 
 async def main():
     if not TOKEN:
-        raise RuntimeError("не задан BOT_TOKEN")
+        raise RuntimeError("BOT_TOKEN не найден")
 
-    logging.basicConfig(level=logging.INFO)
+    bot = Bot(token=TOKEN)
 
-    bot = Bot(
-        token=TOKEN,
-        default=DefaultBotProperties(
-            parse_mode=ParseMode.HTML
-        )
-    )
-
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await bot.session.close()
 
 
 if __name__ == "__main__":
