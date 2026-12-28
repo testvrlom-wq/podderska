@@ -25,8 +25,8 @@ next_req_id = 1
 
 
 class SupportStates(StatesGroup):
-    waiting_request = State()   # пользователь пишет проблему
-    waiting_reply = State()     # админ пишет ответ
+    waiting_request = State()
+    waiting_reply = State()
 
 
 def admin_menu_keyboard() -> InlineKeyboardMarkup:
@@ -177,7 +177,10 @@ async def on_admin_reply(message: Message, state: FSMContext):
         await state.clear()
         return
 
-    await bot.send_message(req["user_id"], message.text)
+    await bot.send_message(
+        req["user_id"],
+        f"ответ администратора:\n{message.text}",
+    )
     await message.answer("ответ отправлен")
 
     requests.pop(req_id, None)
