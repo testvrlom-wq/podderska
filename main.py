@@ -10,12 +10,11 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-# токен бота поддержки
 BOT_TOKEN = os.getenv("SUPPORT_BOT_TOKEN")
 if not BOT_TOKEN:
     raise RuntimeError("Не задана переменная окружения SUPPORT_BOT_TOKEN")
 
-ADMIN_ID = 1234106072  # твой id
+ADMIN_ID = 1234106072
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
@@ -30,6 +29,14 @@ class SupportStates(StatesGroup):
     waiting_reply = State()     # админ пишет ответ
 
 
+def admin_menu_keyboard() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text="просмотр чатов", callback_data="admin:chats")
+    kb.button(text="запросы", callback_data="admin:requests")
+    kb.adjust(2)
+    return kb.as_markup()
+
+
 def request_keyboard(req_id: int) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text="ответить", callback_data=f"req:reply:{req_id}")
@@ -38,24 +45,15 @@ def request_keyboard(req_id: int) -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-# --- /start ---
 @dp.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
 
     if message.from_user.id == ADMIN_ID:
-        # админ — просто показывает запросы, если есть
-        if not requests:
-            await message.answer("запросов нет")
-        else:
-            for req_id, req in requests.items():
-                await message.answer(
-                    f"новый запрос\n\n"
-                    f"id: {req['user_id']}\n"
-                    f"username: @{req['username']}\n"
-                    f"текст: {req['text']}",
-                    reply_markup=request_keyboard(req_id),
-                )
+        await message.answer(
+            "меню администратора:",
+            reply_markup=admin_menu_keyboard(),
+        )
         return
 
     await state.set_state(SupportStates.waiting_request)
@@ -65,7 +63,6 @@ async def cmd_start(message: Message, state: FSMContext):
     )
 
 
-# --- пользователь пишет проблему ---
 @dp.message(SupportStates.waiting_request)
 async def on_request(message: Message, state: FSMContext):
     global next_req_id
@@ -96,7 +93,50 @@ async def on_request(message: Message, state: FSMContext):
     await state.clear()
 
 
-# --- админ: ответить / отклонить ---
+@dp.callback_query(F.data == "admin:chats")
+async def admin_chats(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("нет доступа", show_alert=True)
+        return
+
+    if not requests:
+        await callback.message.answer("чатов нет")
+        await callback.answer()
+        return
+
+    text = "чаты:\n\n"
+    for req_id, req in requests.items():
+        text += (
+            f"id: {req['user_id']}\n"
+            f"username: @{req['username']}\n"
+            f"сообщение: {req['text']}\n\n"
+        )
+    await callback.message.answer(text)
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin:requests")
+async def admin_requests(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("нет доступа", show_alert=True)
+        return
+
+    if not requests:
+        await callback.message.answer("запросов нет")
+        await callback.answer()
+        return
+
+    for req_id, req in requests.items():
+        await callback.message.answer(
+            f"новый запрос\n\n"
+            f"id: {req['user_id']}\n"
+            f"username: @{req['username']}\n"
+            f"текст: {req['text']}",
+            reply_markup=request_keyboard(req_id),
+        )
+    await callback.answer()
+
+
 @dp.callback_query(F.data.startswith("req:"))
 async def on_admin_action(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id != ADMIN_ID:
@@ -122,7 +162,6 @@ async def on_admin_action(callback: CallbackQuery, state: FSMContext):
         await callback.answer()
 
 
-# --- админ пишет ответ ---
 @dp.message(SupportStates.waiting_reply)
 async def on_admin_reply(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
