@@ -1,167 +1,151 @@
-
 import asyncio
 import logging
 import os
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
-from aiogram.types import (
-    Message,
-    CallbackQuery,
-    InlineKeyboardMarkup,
-    InlineKeyboardButton
-)
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = 1234106072
+# токен бота поддержки
+BOT_TOKEN = os.getenv("SUPPORT_BOT_TOKEN")
+if not BOT_TOKEN:
+    raise RuntimeError("Не задана переменная окружения SUPPORT_BOT_TOKEN")
 
-dp = Dispatcher()
+ADMIN_ID = 1234106072  # твой id
 
-# активные ответы администратора
-waiting_for_reply = {}
+logging.basicConfig(level=logging.INFO)
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher(storage=MemoryStorage())
 
-
-def user_keyboard():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="написать в поддержку",
-                callback_data="support"
-            )
-        ]
-    ])
+requests: dict[int, dict] = {}
+next_req_id = 1
 
 
-def admin_keyboard(user_id: int):
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="ответить пользователю",
-                callback_data=f"reply:{user_id}"
-            )
-        ]
-    ])
+class SupportStates(StatesGroup):
+    waiting_request = State()   # пользователь пишет проблему
+    waiting_reply = State()     # админ пишет ответ
 
 
+def request_keyboard(req_id: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text="ответить", callback_data=f"req:reply:{req_id}")
+    kb.button(text="отклонить", callback_data=f"req:decline:{req_id}")
+    kb.adjust(2)
+    return kb.as_markup()
+
+
+# --- /start ---
 @dp.message(CommandStart())
-async def start(message: Message):
+async def cmd_start(message: Message, state: FSMContext):
+    await state.clear()
+
     if message.from_user.id == ADMIN_ID:
-        await message.answer(
-            "<b>LUNEX SUPPORT</b>\n\n"
-            "у вас пока нет новых сообщений"
-        )
+        # админ — просто показывает запросы, если есть
+        if not requests:
+            await message.answer("запросов нет")
+        else:
+            for req_id, req in requests.items():
+                await message.answer(
+                    f"новый запрос\n\n"
+                    f"id: {req['user_id']}\n"
+                    f"username: @{req['username']}\n"
+                    f"текст: {req['text']}",
+                    reply_markup=request_keyboard(req_id),
+                )
         return
 
+    await state.set_state(SupportStates.waiting_request)
     await message.answer(
-        "<b>LUNEX SUPPORT</b>\n\n"
-        "добро пожаловать в службу поддержки\n"
-        "нажми кнопку ниже чтобы отправить обращение",
-        reply_markup=user_keyboard()
+        "добро пожаловать в поддержку lunex\n"
+        "напишите проблему и администраторы ответят как можно скорее"
     )
 
 
-@dp.callback_query(F.data == "support")
-async def support(callback: CallbackQuery):
-    await callback.message.answer(
-        "отправь своё обращение следующим сообщением"
+# --- пользователь пишет проблему ---
+@dp.message(SupportStates.waiting_request)
+async def on_request(message: Message, state: FSMContext):
+    global next_req_id
+
+    if message.from_user.id == ADMIN_ID:
+        await state.clear()
+        return
+
+    req_id = next_req_id
+    next_req_id += 1
+
+    requests[req_id] = {
+        "user_id": message.from_user.id,
+        "username": message.from_user.username or "нет",
+        "text": message.text or "(не текст)",
+    }
+
+    await message.answer("ожидайте ответ администратора")
+
+    await bot.send_message(
+        ADMIN_ID,
+        f"новый запрос\n\n"
+        f"id: {message.from_user.id}\n"
+        f"username: @{message.from_user.username or 'нет'}\n"
+        f"текст: {message.text or '(не текст)'}",
+        reply_markup=request_keyboard(req_id),
     )
-    await callback.answer()
+    await state.clear()
 
 
-@dp.callback_query(F.data.startswith("reply:"))
-async def reply_button(callback: CallbackQuery):
+# --- админ: ответить / отклонить ---
+@dp.callback_query(F.data.startswith("req:"))
+async def on_admin_action(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id != ADMIN_ID:
         await callback.answer("нет доступа", show_alert=True)
         return
 
-    user_id = int(callback.data.split(":")[1])
-    waiting_for_reply[ADMIN_ID] = user_id
+    _, action, req_id_str = callback.data.split(":")
+    req_id = int(req_id_str)
 
-    await callback.message.answer(
-        f"напиши ответ пользователю с id <code>{user_id}</code>"
-    )
-    await callback.answer()
-
-
-@dp.message(F.from_user.id == ADMIN_ID)
-async def admin_message(message: Message, bot: Bot):
-    user_id = waiting_for_reply.pop(ADMIN_ID, None)
-
-    if user_id is None:
+    if action == "decline":
+        req = requests.get(req_id)
+        if req:
+            await bot.send_message(req["user_id"], "администратор отклонил ваш запрос")
+            requests.pop(req_id, None)
+        await callback.message.edit_text(callback.message.text + "\n\nотклонено")
+        await callback.answer()
         return
 
-    try:
-        await bot.send_message(
-            user_id,
-            "<b>сообщение от администрации LUNEX</b>\n\n"
-            + (message.text or message.caption or "вам отправлено сообщение")
-        )
-
-        # если администратор отправил фото или документ
-        if message.photo or message.document:
-            await bot.copy_message(
-                chat_id=user_id,
-                from_chat_id=message.chat.id,
-                message_id=message.message_id
-            )
-
-        await message.answer("ответ отправлен пользователю")
-
-    except Exception:
-        logging.exception("ошибка ответа")
-        await message.answer("не удалось отправить ответ")
+    if action == "reply":
+        await state.update_data(req_id=req_id)
+        await state.set_state(SupportStates.waiting_reply)
+        await callback.message.answer("напишите ответ")
+        await callback.answer()
 
 
-@dp.message(F.from_user.id != ADMIN_ID)
-async def user_message(message: Message, bot: Bot):
-    if message.text and message.text.startswith("/"):
+# --- админ пишет ответ ---
+@dp.message(SupportStates.waiting_reply)
+async def on_admin_reply(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("нет доступа")
         return
 
-    try:
-        username = (
-            f"@{message.from_user.username}"
-            if message.from_user.username
-            else "отсутствует"
-        )
+    data = await state.get_data()
+    req_id = data.get("req_id")
+    req = requests.get(req_id)
 
-        await bot.send_message(
-            ADMIN_ID,
-            "<b>НОВОЕ ОБРАЩЕНИЕ LUNEX</b>\n\n"
-            f"от пользователя: {username}\n"
-            f"id: <code>{message.from_user.id}</code>",
-            reply_markup=admin_keyboard(message.from_user.id)
-        )
+    if not req:
+        await message.answer("запрос не найден")
+        await state.clear()
+        return
 
-        await bot.copy_message(
-            chat_id=ADMIN_ID,
-            from_chat_id=message.chat.id,
-            message_id=message.message_id
-        )
+    await bot.send_message(req["user_id"], message.text)
+    await message.answer("ответ отправлен")
 
-        await message.answer(
-            "обращение отправлено администрации LUNEX"
-        )
-
-    except Exception:
-        logging.exception("ошибка обращения")
-        await message.answer("не удалось отправить обращение")
+    requests.pop(req_id, None)
+    await state.clear()
 
 
 async def main():
-    if not TOKEN:
-        raise RuntimeError("не задан BOT_TOKEN")
-
-    logging.basicConfig(level=logging.INFO)
-
-    bot = Bot(
-        token=TOKEN,
-        default=DefaultBotProperties(
-            parse_mode=ParseMode.HTML
-        )
-    )
-
     await dp.start_polling(bot)
 
 
