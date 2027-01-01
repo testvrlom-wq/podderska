@@ -1,191 +1,255 @@
 import asyncio
+import html
 import logging
 import os
-
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    Message, CallbackQuery,
+    InlineKeyboardMarkup, InlineKeyboardButton,
+)
 from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.state import StatesGroup, State
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup
-from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-BOT_TOKEN = os.getenv("SUPPORT_BOT_TOKEN")
-if not BOT_TOKEN:
+SUPPORT_BOT_TOKEN = os.getenv("SUPPORT_BOT_TOKEN")
+if not SUPPORT_BOT_TOKEN:
     raise RuntimeError("Не задана переменная окружения SUPPORT_BOT_TOKEN")
 
 ADMIN_ID = 1234106072
 
 logging.basicConfig(level=logging.INFO)
-bot = Bot(token=BOT_TOKEN)
+
+bot = Bot(token=SUPPORT_BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
-requests: dict[int, dict] = {}
-next_req_id = 1
+# Заявки: ticket_id -> dict
+tickets: dict[int, dict] = {}
+ticket_counter = 0
+
+# Кому сейчас отвечает админ: admin_id -> ticket_id
+admin_reply_target: dict[int, int] = {}
 
 
 class SupportStates(StatesGroup):
-    waiting_request = State()
-    waiting_reply = State()
+    waiting_question = State()
 
 
-def admin_menu_keyboard() -> InlineKeyboardMarkup:
-    kb = InlineKeyboardBuilder()
-    kb.button(text="просмотр чатов", callback_data="admin:chats")
-    kb.button(text="запросы", callback_data="admin:requests")
-    kb.adjust(2)
-    return kb.as_markup()
+class AdminStates(StatesGroup):
+    replying_ticket = State()
 
 
-def request_keyboard(req_id: int) -> InlineKeyboardMarkup:
-    kb = InlineKeyboardBuilder()
-    kb.button(text="ответить", callback_data=f"req:reply:{req_id}")
-    kb.button(text="отклонить", callback_data=f"req:decline:{req_id}")
-    kb.adjust(2)
-    return kb.as_markup()
+# ---------- Клавиатуры ----------
 
+def ticket_action_keyboard(ticket_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="Отклонить", callback_data=f"ticket:reject:{ticket_id}"),
+            InlineKeyboardButton(text="Ответить", callback_data=f"ticket:reply:{ticket_id}"),
+        ],
+    ])
+
+
+def admin_panel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="1. Чаты", callback_data="admin:chats"),
+            InlineKeyboardButton(text="2. Заявка", callback_data="admin:tickets"),
+        ],
+    ])
+
+
+# ---------- Хелперы ----------
+
+def is_admin(user_id: int) -> bool:
+    return user_id == ADMIN_ID
+
+
+def open_tickets_count() -> int:
+    return sum(1 for t in tickets.values() if t["status"] == "open")
+
+
+# ---------- Пользовательские хендлеры ----------
 
 @dp.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
-    await state.clear()
+    user_id = message.from_user.id
 
-    if message.from_user.id == ADMIN_ID:
+    if is_admin(user_id):
+        await state.clear()
         await message.answer(
-            "меню администратора:",
-            reply_markup=admin_menu_keyboard(),
+            f"Привет, {message.from_user.first_name} у вас {open_tickets_count()} заявок"
         )
         return
 
-    await state.set_state(SupportStates.waiting_request)
+    await state.clear()
     await message.answer(
-        "добро пожаловать в поддержку lunex\n"
-        "напишите проблему и администраторы ответят как можно скорее"
+        f"Здравствуй, {message.from_user.first_name}, это чат поддержки. "
+        f"Опишите ваш вопрос или проблему, и я перенаправлю вас."
     )
+    await state.set_state(SupportStates.waiting_question)
 
 
-@dp.message(SupportStates.waiting_request)
-async def on_request(message: Message, state: FSMContext):
-    global next_req_id
+@dp.message(SupportStates.waiting_question)
+async def support_question(message: Message, state: FSMContext):
+    global ticket_counter
 
-    if message.from_user.id == ADMIN_ID:
-        await state.clear()
-        return
+    user = message.from_user
+    text = message.text or ""
 
-    req_id = next_req_id
-    next_req_id += 1
-
-    requests[req_id] = {
-        "user_id": message.from_user.id,
-        "username": message.from_user.username or "нет",
-        "text": message.text or "(не текст)",
+    ticket_counter += 1
+    tid = ticket_counter
+    tickets[tid] = {
+        "user_id": user.id,
+        "username": f"@{user.username}" if user.username else "нет username",
+        "name": user.first_name or "",
+        "text": text,
+        "status": "open",
     }
 
-    await message.answer("ожидайте ответ администратора")
+    await message.answer("✅ Ваш вопрос отправлен в поддержку. Ожидайте ответа.")
 
-    await bot.send_message(
-        ADMIN_ID,
-        f"новый запрос\n\n"
-        f"id: {message.from_user.id}\n"
-        f"username: @{message.from_user.username or 'нет'}\n"
-        f"текст: {message.text or '(не текст)'}",
-        reply_markup=request_keyboard(req_id),
+    admin_text = (
+        f"📩 <b>Новая заявка #{tid}</b>\n"
+        f"ID: <code>{user.id}</code>\n"
+        f"Юз: {html.escape(tickets[tid]['username'])}\n"
+        f"Имя: {html.escape(user.first_name or '')}\n"
+        f"Вопрос:\n{html.escape(text)}"
     )
+
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            admin_text,
+            parse_mode="HTML",
+            reply_markup=ticket_action_keyboard(tid),
+        )
+    except Exception as e:
+        logging.error(f"Не удалось отправить заявку админу: {e}")
+
     await state.clear()
+
+
+# ---------- Админ-панель ----------
+
+@dp.message(Command("adminpanel"))
+async def cmd_adminpanel(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await state.clear()
+    await message.answer("Выберите кнопки:", reply_markup=admin_panel_keyboard())
 
 
 @dp.callback_query(F.data == "admin:chats")
-async def admin_chats(callback: CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        await callback.answer("нет доступа", show_alert=True)
+async def cb_admin_chats(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Недостаточно прав", show_alert=True)
         return
 
-    if not requests:
-        await callback.message.answer("чатов нет")
-        await callback.answer()
+    open_tickets = [(tid, t) for tid, t in tickets.items() if t["status"] == "open"]
+    if not open_tickets:
+        await call.message.answer("Активных чатов нет.")
+    else:
+        lines = [f"💬 <b>Активные чаты ({len(open_tickets)})</b>"]
+        for tid, t in open_tickets:
+            lines.append(
+                f"#{tid} — {html.escape(t['name'])} ({html.escape(t['username'])}, ID: {t['user_id']})"
+            )
+        await call.message.answer("\n".join(lines), parse_mode="HTML")
+    await call.answer()
+
+
+@dp.callback_query(F.data == "admin:tickets")
+async def cb_admin_tickets(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Недостаточно прав", show_alert=True)
         return
 
-    text = "чаты:\n\n"
-    for req_id, req in requests.items():
-        text += (
-            f"id: {req['user_id']}\n"
-            f"username: @{req['username']}\n"
-            f"сообщение: {req['text']}\n\n"
+    if not tickets:
+        await call.message.answer("Заявок пока нет.")
+    else:
+        lines = [f"📋 <b>Все заявки ({len(tickets)})</b>"]
+        for tid, t in tickets.items():
+            status = "🟢 открыта" if t["status"] == "open" else (
+                "🔴 отклонена" if t["status"] == "rejected" else "🟡 отвечена"
+            )
+            lines.append(
+                f"#{tid} — {html.escape(t['name'])} ({html.escape(t['username'])}) — {status}\n"
+                f"   {html.escape(t['text'][:60])}"
+            )
+        await call.message.answer("\n".join(lines), parse_mode="HTML")
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("ticket:"))
+async def cb_ticket_action(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        await call.answer("Недостаточно прав", show_alert=True)
+        return
+
+    parts = call.data.split(":")
+    action = parts[1]
+    tid = int(parts[2])
+
+    if tid not in tickets:
+        await call.answer("Заявка не найдена", show_alert=True)
+        return
+
+    ticket = tickets[tid]
+
+    if action == "reject":
+        ticket["status"] = "rejected"
+        await call.message.edit_reply_markup(reply_markup=None)
+        await call.message.answer(f"❌ Заявка #{tid} отклонена.")
+        try:
+            await bot.send_message(
+                ticket["user_id"],
+                "❌ Ваша заявка в поддержку была отклонена.",
+            )
+        except Exception:
+            pass
+        await call.answer()
+
+    elif action == "reply":
+        admin_reply_target[call.from_user.id] = tid
+        await call.message.edit_reply_markup(reply_markup=None)
+        await call.message.answer(
+            f"✏️ Напишите ответ для заявки #{tid} ({ticket['name']}):"
         )
-    await callback.message.answer(text)
-    await callback.answer()
+        await state.set_state(AdminStates.replying_ticket)
+        await call.answer()
 
 
-@dp.callback_query(F.data == "admin:requests")
-async def admin_requests(callback: CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        await callback.answer("нет доступа", show_alert=True)
+@dp.message(AdminStates.replying_ticket)
+async def admin_reply_send(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
         return
 
-    if not requests:
-        await callback.message.answer("запросов нет")
-        await callback.answer()
-        return
-
-    for req_id, req in requests.items():
-        await callback.message.answer(
-            f"новый запрос\n\n"
-            f"id: {req['user_id']}\n"
-            f"username: @{req['username']}\n"
-            f"текст: {req['text']}",
-            reply_markup=request_keyboard(req_id),
-        )
-    await callback.answer()
-
-
-@dp.callback_query(F.data.startswith("req:"))
-async def on_admin_action(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
-        await callback.answer("нет доступа", show_alert=True)
-        return
-
-    _, action, req_id_str = callback.data.split(":")
-    req_id = int(req_id_str)
-
-    if action == "decline":
-        req = requests.get(req_id)
-        if req:
-            await bot.send_message(req["user_id"], "администратор отклонил ваш запрос")
-            requests.pop(req_id, None)
-        await callback.message.edit_text(callback.message.text + "\n\nотклонено")
-        await callback.answer()
-        return
-
-    if action == "reply":
-        await state.update_data(req_id=req_id)
-        await state.set_state(SupportStates.waiting_reply)
-        await callback.message.answer("напишите ответ")
-        await callback.answer()
-
-
-@dp.message(SupportStates.waiting_reply)
-async def on_admin_reply(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
-        await message.answer("нет доступа")
-        return
-
-    data = await state.get_data()
-    req_id = data.get("req_id")
-    req = requests.get(req_id)
-
-    if not req:
-        await message.answer("запрос не найден")
+    tid = admin_reply_target.get(message.from_user.id)
+    if not tid or tid not in tickets:
+        await message.answer("Заявка не найдена.")
         await state.clear()
         return
 
-    await bot.send_message(
-        req["user_id"],
-        f"ответ администратора:\n{message.text}",
-    )
-    await message.answer("ответ отправлен")
+    ticket = tickets[tid]
+    reply_text = message.text or ""
 
-    requests.pop(req_id, None)
+    try:
+        await bot.send_message(
+            ticket["user_id"],
+            f"📨 <b>Ответ поддержки по заявке #{tid}:</b>\n\n{html.escape(reply_text)}",
+            parse_mode="HTML",
+        )
+        ticket["status"] = "answered"
+        await message.answer(f"✅ Ответ отправлен пользователю (заявка #{tid}).")
+    except Exception as e:
+        await message.answer(f"❌ Не удалось отправить: {e}")
+
+    admin_reply_target.pop(message.from_user.id, None)
     await state.clear()
 
+
+# ---------- Запуск ----------
 
 async def main():
     await dp.start_polling(bot)
